@@ -1,0 +1,22 @@
+{
+  "name": "visortvapi",
+  "version": "1.0.0",
+  "description": "API REST y Motor de Señalización Digital para Visor TV Sistemas",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2"
+  },
+  "keywords": [
+    "visor-tv",
+    "api",
+    "digital-signage",
+    "serverless"
+  ],
+  "author": "Antigravity Systems",
+  "license": "MIT"
+}
