@@ -12,6 +12,15 @@ app.use(cors());
 app.use(express.json({ limit: '500mb' }));
 app.use(express.urlencoded({ extended: true, limit: '500mb' }));
 
+// Disable HTTP caching on all API responses so updates show immediately
+app.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('Surrogate-Control', 'no-store');
+  next();
+});
+
 // Storage setup
 const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 const DB_PATH = IS_SERVERLESS ? '/tmp/visor_tv_data.json' : path.join(__dirname, 'data', 'visor_tv_data.json');
@@ -39,12 +48,14 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
-  limits: { fileSize: 500 * 1024 * 1024 } // 500 MB limit
+  limits: { fileSize: 500 * 1024 * 1024 }
 });
 
 // Serve uploaded files
 app.use('/uploads', express.static(UPLOAD_DIR));
 app.use('/api/uploads', express.static(UPLOAD_DIR));
+
+let memoryDb = null;
 
 const INITIAL_DATA = {
   users: [
@@ -174,28 +185,68 @@ const INITIAL_DATA = {
   }
 };
 
-function getDb() {
+async function getDb() {
+  const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+
+  if (kvUrl && kvToken) {
+    try {
+      const res = await fetch(`${kvUrl}/get/visor_tv_db`, {
+        headers: { Authorization: `Bearer ${kvToken}` }
+      });
+      const json = await res.json();
+      if (json.result) {
+        const parsed = typeof json.result === 'string' ? JSON.parse(json.result) : json.result;
+        memoryDb = parsed;
+        return parsed;
+      }
+    } catch (e) {
+      console.error('KV get error:', e);
+    }
+  }
+
+  if (memoryDb) return memoryDb;
+
   try {
     if (!fs.existsSync(DB_PATH)) {
       const dir = path.dirname(DB_PATH);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(DB_PATH, JSON.stringify(INITIAL_DATA, null, 2), 'utf-8');
-      return JSON.parse(JSON.stringify(INITIAL_DATA));
+      memoryDb = JSON.parse(JSON.stringify(INITIAL_DATA));
+      return memoryDb;
     }
     const raw = fs.readFileSync(DB_PATH, 'utf-8');
-    return JSON.parse(raw);
+    memoryDb = JSON.parse(raw);
+    return memoryDb;
   } catch (e) {
-    return JSON.parse(JSON.stringify(INITIAL_DATA));
+    memoryDb = JSON.parse(JSON.stringify(INITIAL_DATA));
+    return memoryDb;
   }
 }
 
-function saveDb(data) {
+async function saveDb(data) {
+  memoryDb = data;
+  const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+
+  if (kvUrl && kvToken) {
+    try {
+      await fetch(`${kvUrl}/set/visor_tv_db`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${kvToken}` },
+        body: JSON.stringify(data)
+      });
+    } catch (e) {
+      console.error('KV set error:', e);
+    }
+  }
+
   try {
     const dir = path.dirname(DB_PATH);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(DB_PATH, JSON.stringify(data, null, 2), 'utf-8');
   } catch (e) {
-    console.error('Error saving database:', e);
+    console.error('Error saving database to file:', e);
   }
 }
 
@@ -225,31 +276,25 @@ function getBaseUrl(req) {
 // -------------------------------------------------------------
 // Root & Health check
 // -------------------------------------------------------------
-app.get(['/', '/api', '/api/index.php'], (req, res) => {
+app.get(['/', '/api', '/api/index.php'], async (req, res) => {
+  const db = await getDb();
   res.json({
     success: true,
     name: 'Visor TV API',
     status: 'online',
     version: '1.0.0',
     platform: IS_SERVERLESS ? 'Vercel Serverless' : 'Node.js Local Server',
-    server_time: new Date().toISOString(),
-    endpoints: [
-      'POST /api/auth.php?action=login',
-      'GET /api/sedes.php',
-      'GET /api/media.php?sede_id={id}',
-      'POST /api/media.php (Multipart Upload / Add URL)',
-      'GET /api/playlist.php?slug={slug}',
-      'GET /api/stats.php',
-      'GET /api/settings.php'
-    ]
+    cloud_persistence: Boolean(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL),
+    total_sedes: db.sedes.length,
+    server_time: new Date().toISOString()
   });
 });
 
 // -------------------------------------------------------------
 // 1. AUTH ENDPOINTS
 // -------------------------------------------------------------
-app.all(['/api/auth', '/api/auth.php'], (req, res) => {
-  const db = getDb();
+app.all(['/api/auth', '/api/auth.php'], async (req, res) => {
+  const db = await getDb();
   const action = req.query.action || 'login';
 
   if (action === 'login' && req.method === 'POST') {
@@ -279,7 +324,7 @@ app.all(['/api/auth', '/api/auth.php'], (req, res) => {
     const { new_password } = req.body || {};
     if (new_password && new_password.length >= 4) {
       db.users[0].password = new_password;
-      saveDb(db);
+      await saveDb(db);
       return res.json({ success: true, message: 'Contraseña actualizada' });
     }
     return res.status(400).json({ success: false, error: 'Contraseña no válida' });
@@ -291,8 +336,8 @@ app.all(['/api/auth', '/api/auth.php'], (req, res) => {
 // -------------------------------------------------------------
 // 2. SEDES ENDPOINTS
 // -------------------------------------------------------------
-app.all(['/api/sedes', '/api/sedes.php'], (req, res) => {
-  const db = getDb();
+app.all(['/api/sedes', '/api/sedes.php'], async (req, res) => {
+  const db = await getDb();
   const action = req.query.action || '';
   const id = req.query.id ? parseInt(req.query.id, 10) : null;
   const slug = req.query.slug || null;
@@ -304,7 +349,7 @@ app.all(['/api/sedes', '/api/sedes.php'], (req, res) => {
       const s = db.sedes.find(item => item.id === o.id);
       if (s) s.order_num = o.order_num;
     });
-    saveDb(db);
+    await saveDb(db);
     return res.json({ success: true, message: 'Orden actualizado' });
   }
 
@@ -365,7 +410,7 @@ app.all(['/api/sedes', '/api/sedes.php'], (req, res) => {
       created_at: new Date().toISOString()
     };
     db.sedes.push(newSede);
-    saveDb(db);
+    await saveDb(db);
     return res.status(201).json({ success: true, message: 'Sede creada', data: newSede });
   }
 
@@ -374,7 +419,7 @@ app.all(['/api/sedes', '/api/sedes.php'], (req, res) => {
     const idx = db.sedes.findIndex(s => s.id === id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Sede no encontrada' });
     db.sedes[idx] = { ...db.sedes[idx], ...req.body, id };
-    saveDb(db);
+    await saveDb(db);
     return res.json({ success: true, message: 'Sede actualizada' });
   }
 
@@ -382,7 +427,7 @@ app.all(['/api/sedes', '/api/sedes.php'], (req, res) => {
   if (req.method === 'DELETE' && id !== null) {
     db.sedes = db.sedes.filter(s => s.id !== id);
     db.media_items = db.media_items.filter(m => m.sede_id !== id);
-    saveDb(db);
+    await saveDb(db);
     return res.json({ success: true, message: 'Sede eliminada' });
   }
 
@@ -392,8 +437,8 @@ app.all(['/api/sedes', '/api/sedes.php'], (req, res) => {
 // -------------------------------------------------------------
 // 3. MEDIA ENDPOINTS (Upload, Add URL, Update, Delete, Reorder)
 // -------------------------------------------------------------
-app.all(['/api/media', '/api/media.php'], upload.any(), (req, res) => {
-  const db = getDb();
+app.all(['/api/media', '/api/media.php'], upload.any(), async (req, res) => {
+  const db = await getDb();
   const action = req.query.action || '';
   const id = req.query.id ? parseInt(req.query.id, 10) : null;
   const sedeId = req.query.sede_id ? parseInt(req.query.sede_id, 10) : (req.body?.sede_id ? parseInt(req.body.sede_id, 10) : null);
@@ -425,7 +470,7 @@ app.all(['/api/media', '/api/media.php'], upload.any(), (req, res) => {
       created_at: new Date().toISOString()
     };
     db.media_items.push(newItem);
-    saveDb(db);
+    await saveDb(db);
     return res.status(201).json({ success: true, message: 'Contenido añadido por URL', data: newItem });
   }
 
@@ -467,7 +512,7 @@ app.all(['/api/media', '/api/media.php'], upload.any(), (req, res) => {
       uploadedItems.push(newItem);
     }
 
-    saveDb(db);
+    await saveDb(db);
     return res.status(201).json({
       success: true,
       message: `${uploadedItems.length} archivo(s) subido(s) con éxito`,
@@ -482,7 +527,7 @@ app.all(['/api/media', '/api/media.php'], upload.any(), (req, res) => {
       const m = db.media_items.find(item => item.id === o.id);
       if (m) m.order_num = o.order_num;
     });
-    saveDb(db);
+    await saveDb(db);
     return res.json({ success: true, message: 'Orden guardado' });
   }
 
@@ -490,7 +535,7 @@ app.all(['/api/media', '/api/media.php'], upload.any(), (req, res) => {
   if (action === 'bulk-delete' && req.method === 'POST') {
     const ids = req.body.ids || [];
     db.media_items = db.media_items.filter(m => !ids.includes(m.id));
-    saveDb(db);
+    await saveDb(db);
     return res.json({ success: true, message: 'Archivos eliminados' });
   }
 
@@ -513,14 +558,14 @@ app.all(['/api/media', '/api/media.php'], upload.any(), (req, res) => {
     const idx = db.media_items.findIndex(m => m.id === id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Media no encontrado' });
     db.media_items[idx] = { ...db.media_items[idx], ...req.body, id };
-    saveDb(db);
+    await saveDb(db);
     return res.json({ success: true, message: 'Contenido actualizado' });
   }
 
   // Delete Single Media
   if (req.method === 'DELETE' && id !== null) {
     db.media_items = db.media_items.filter(m => m.id !== id);
-    saveDb(db);
+    await saveDb(db);
     return res.json({ success: true, message: 'Archivo eliminado' });
   }
 
@@ -530,8 +575,8 @@ app.all(['/api/media', '/api/media.php'], upload.any(), (req, res) => {
 // -------------------------------------------------------------
 // 4. PLAYLIST ENDPOINTS
 // -------------------------------------------------------------
-app.all(['/api/playlist', '/api/playlist.php'], (req, res) => {
-  const db = getDb();
+app.all(['/api/playlist', '/api/playlist.php'], async (req, res) => {
+  const db = await getDb();
   const sedeId = req.query.sede_id ? parseInt(req.query.sede_id, 10) : null;
   const slug = req.query.slug || null;
 
@@ -569,8 +614,8 @@ app.all(['/api/playlist', '/api/playlist.php'], (req, res) => {
 // -------------------------------------------------------------
 // 5. STATS ENDPOINTS
 // -------------------------------------------------------------
-app.all(['/api/stats', '/api/stats.php'], (req, res) => {
-  const db = getDb();
+app.all(['/api/stats', '/api/stats.php'], async (req, res) => {
+  const db = await getDb();
   const totalSedes = db.sedes.length;
   const activeSedes = db.sedes.filter(s => s.is_active === 1).length;
   const totalMedia = db.media_items.length;
@@ -609,6 +654,7 @@ app.all(['/api/stats', '/api/stats.php'], (req, res) => {
     })),
     system: {
       platform: IS_SERVERLESS ? 'Vercel Serverless' : 'Node.js Express Server',
+      cloud_persistence: Boolean(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL),
       node_version: process.version,
       server_time: new Date().toISOString()
     }
@@ -618,11 +664,11 @@ app.all(['/api/stats', '/api/stats.php'], (req, res) => {
 // -------------------------------------------------------------
 // 6. SETTINGS ENDPOINTS
 // -------------------------------------------------------------
-app.all(['/api/settings', '/api/settings.php'], (req, res) => {
-  const db = getDb();
+app.all(['/api/settings', '/api/settings.php'], async (req, res) => {
+  const db = await getDb();
   if (req.method === 'POST' || req.method === 'PUT') {
     db.settings = { ...db.settings, ...req.body };
-    saveDb(db);
+    await saveDb(db);
     return res.json({ success: true, message: 'Configuración guardada' });
   }
   return res.json({ success: true, settings: db.settings });
