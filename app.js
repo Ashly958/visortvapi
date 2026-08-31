@@ -303,7 +303,7 @@ app.get(['/', '/api', '/api/index.php'], async (req, res) => {
     status: 'online',
     version: '1.0.0',
     platform: IS_SERVERLESS ? 'Vercel Serverless' : 'Node.js Local Server',
-    cloud_persistence: Boolean(process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL),
+    cloud_persistence: Boolean(UPSTASH_URL),
     total_sedes: db.sedes.length,
     server_time: new Date().toISOString()
   });
