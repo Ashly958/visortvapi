@@ -3,17 +3,48 @@ const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const multer = require('multer');
 
 const app = express();
 
 // Middlewares
 app.use(cors());
-app.use(express.json({ limit: '100mb' }));
-app.use(express.urlencoded({ extended: true, limit: '100mb' }));
+app.use(express.json({ limit: '500mb' }));
+app.use(express.urlencoded({ extended: true, limit: '500mb' }));
 
 // Storage setup
 const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 const DB_PATH = IS_SERVERLESS ? '/tmp/visor_tv_data.json' : path.join(__dirname, 'data', 'visor_tv_data.json');
+const UPLOAD_DIR = IS_SERVERLESS ? '/tmp/uploads' : path.join(__dirname, 'data', 'uploads');
+
+if (!fs.existsSync(UPLOAD_DIR)) {
+  try { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); } catch (e) {}
+}
+
+// Multer storage configuration
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    if (!fs.existsSync(UPLOAD_DIR)) {
+      try { fs.mkdirSync(UPLOAD_DIR, { recursive: true }); } catch (e) {}
+    }
+    cb(null, UPLOAD_DIR);
+  },
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const unique = crypto.randomBytes(6).toString('hex');
+    const safeName = `media_${Date.now()}_${unique}${ext}`;
+    cb(null, safeName);
+  }
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 500 * 1024 * 1024 } // 500 MB limit
+});
+
+// Serve uploaded files
+app.use('/uploads', express.static(UPLOAD_DIR));
+app.use('/api/uploads', express.static(UPLOAD_DIR));
 
 const INITIAL_DATA = {
   users: [
@@ -185,6 +216,12 @@ function formatBytes(bytes) {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
+function getBaseUrl(req) {
+  const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+  const host = req.headers['x-forwarded-host'] || req.headers.host || 'visortvapi.vercel.app';
+  return `${protocol}://${host}`;
+}
+
 // -------------------------------------------------------------
 // Root & Health check
 // -------------------------------------------------------------
@@ -200,7 +237,7 @@ app.get(['/', '/api', '/api/index.php'], (req, res) => {
       'POST /api/auth.php?action=login',
       'GET /api/sedes.php',
       'GET /api/media.php?sede_id={id}',
-      'POST /api/media.php?action=add-url',
+      'POST /api/media.php (Multipart Upload / Add URL)',
       'GET /api/playlist.php?slug={slug}',
       'GET /api/stats.php',
       'GET /api/settings.php'
@@ -353,13 +390,14 @@ app.all(['/api/sedes', '/api/sedes.php'], (req, res) => {
 });
 
 // -------------------------------------------------------------
-// 3. MEDIA ENDPOINTS
+// 3. MEDIA ENDPOINTS (Upload, Add URL, Update, Delete, Reorder)
 // -------------------------------------------------------------
-app.all(['/api/media', '/api/media.php'], (req, res) => {
+app.all(['/api/media', '/api/media.php'], upload.any(), (req, res) => {
   const db = getDb();
   const action = req.query.action || '';
   const id = req.query.id ? parseInt(req.query.id, 10) : null;
-  const sedeId = req.query.sede_id ? parseInt(req.query.sede_id, 10) : null;
+  const sedeId = req.query.sede_id ? parseInt(req.query.sede_id, 10) : (req.body?.sede_id ? parseInt(req.body.sede_id, 10) : null);
+  const baseUrl = getBaseUrl(req);
 
   // Add by URL
   if (action === 'add-url' && req.method === 'POST') {
@@ -388,7 +426,53 @@ app.all(['/api/media', '/api/media.php'], (req, res) => {
     };
     db.media_items.push(newItem);
     saveDb(db);
-    return res.status(201).json({ success: true, message: 'Contenido añadido', data: newItem });
+    return res.status(201).json({ success: true, message: 'Contenido añadido por URL', data: newItem });
+  }
+
+  // Upload Local Files (Multipart/form-data)
+  if (req.method === 'POST' && (req.files && req.files.length > 0)) {
+    if (!sedeId) {
+      return res.status(400).json({ success: false, error: 'El ID de la sede es requerido' });
+    }
+
+    const uploadedItems = [];
+    let currentMaxId = db.media_items.reduce((max, m) => Math.max(max, m.id), 0);
+    let currentMaxOrder = db.media_items.filter(m => m.sede_id === sedeId).reduce((max, m) => Math.max(max, m.order_num || 0), 0);
+
+    for (const file of req.files) {
+      currentMaxId++;
+      currentMaxOrder++;
+      const isVideo = file.mimetype.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi)$/i.test(file.originalname);
+      const fileUrl = `${baseUrl}/uploads/${file.filename}`;
+
+      const newItem = {
+        id: currentMaxId,
+        sede_id: sedeId,
+        title: path.parse(file.originalname).name,
+        type: isVideo ? 'video' : 'image',
+        filename: fileUrl,
+        url: fileUrl,
+        original_name: file.originalname,
+        mime_type: file.mimetype,
+        file_size: file.size,
+        formatted_size: formatBytes(file.size),
+        duration: isVideo ? 0 : (parseInt(req.body.duration, 10) || 10),
+        fit_mode: req.body.fit_mode || 'contain',
+        order_num: currentMaxOrder,
+        is_active: 1,
+        created_at: new Date().toISOString()
+      };
+
+      db.media_items.push(newItem);
+      uploadedItems.push(newItem);
+    }
+
+    saveDb(db);
+    return res.status(201).json({
+      success: true,
+      message: `${uploadedItems.length} archivo(s) subido(s) con éxito`,
+      data: uploadedItems
+    });
   }
 
   // Reorder Media
