@@ -198,27 +198,29 @@ const INITIAL_DATA = {
   }
 };
 
-async function getDb() {
-  const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+const UPSTASH_URL = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || 'https://true-impala-256701.upstash.io';
+const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || 'gQAAAAAAA-q9AAIgcDFmZjdjZTIwYWI1NDM0MzRlOTlhYWMxOGNlMzA2MjVlZA';
 
-  if (kvUrl && kvToken) {
+async function getDb() {
+  if (UPSTASH_URL && UPSTASH_TOKEN) {
     try {
-      const res = await fetch(`${kvUrl}/get/visor_tv_db`, {
-        headers: { Authorization: `Bearer ${kvToken}` }
+      const res = await fetch(`${UPSTASH_URL}/get/visor_tv_db`, {
+        headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` }
       });
       const json = await res.json();
-      if (json.result) {
+      if (json.result && json.result !== 'OK') {
         const parsed = typeof json.result === 'string' ? JSON.parse(json.result) : json.result;
-        memoryDb = parsed;
-        return parsed;
+        if (parsed && Array.isArray(parsed.sedes)) {
+          memoryDb = parsed;
+          return parsed;
+        }
       }
     } catch (e) {
-      console.error('KV get error:', e);
+      console.error('Upstash get error:', e);
     }
   }
 
-  if (memoryDb) return memoryDb;
+  if (memoryDb && Array.isArray(memoryDb.sedes)) return memoryDb;
 
   try {
     if (!fs.existsSync(DB_PATH)) {
@@ -226,6 +228,9 @@ async function getDb() {
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(DB_PATH, JSON.stringify(INITIAL_DATA, null, 2), 'utf-8');
       memoryDb = JSON.parse(JSON.stringify(INITIAL_DATA));
+      if (UPSTASH_URL && UPSTASH_TOKEN) {
+        await saveDb(memoryDb);
+      }
       return memoryDb;
     }
     const raw = fs.readFileSync(DB_PATH, 'utf-8');
@@ -239,18 +244,19 @@ async function getDb() {
 
 async function saveDb(data) {
   memoryDb = data;
-  const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
 
-  if (kvUrl && kvToken) {
+  if (UPSTASH_URL && UPSTASH_TOKEN) {
     try {
-      await fetch(`${kvUrl}/set/visor_tv_db`, {
+      await fetch(`${UPSTASH_URL}/set/visor_tv_db`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${kvToken}` },
+        headers: {
+          Authorization: `Bearer ${UPSTASH_TOKEN}`,
+          'Content-Type': 'application/json'
+        },
         body: JSON.stringify(data)
       });
     } catch (e) {
-      console.error('KV set error:', e);
+      console.error('Upstash save error:', e);
     }
   }
 
