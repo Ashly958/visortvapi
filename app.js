@@ -507,7 +507,14 @@ app.all(['/api/media', '/api/media.php'], upload.any(), async (req, res) => {
       currentMaxId++;
       currentMaxOrder++;
       const isVideo = file.mimetype.startsWith('video/') || /\.(mp4|webm|mov|mkv|avi)$/i.test(file.originalname);
-      const fileUrl = `${baseUrl}/uploads/${file.filename}`;
+      
+      let fileUrl = `${baseUrl}/uploads/${file.filename}`;
+      if (!isVideo || file.size < 4 * 1024 * 1024) {
+        try {
+          const b64 = fs.readFileSync(file.path).toString('base64');
+          fileUrl = `data:${file.mimetype || (isVideo ? 'video/mp4' : 'image/jpeg')};base64,${b64}`;
+        } catch (e) {}
+      }
 
       const newItem = {
         id: currentMaxId,
